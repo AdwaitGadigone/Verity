@@ -7,6 +7,8 @@ This is the "brain" of Verity. It takes the article data, runs ALL 6
 criteria at the same time (in parallel), collects their scores, and
 calculates the final 0-100 credibility score.
 
+Anything marked N/A is left out and the rest are scaled up to fill the gap.
+
 THE FORMULA:
   Final Score = (C1 x 0.20) + (C2 x 0.20) + (C3 x 0.25) +
                 (C4 x 0.15) + (C5 x 0.10) + (C6 x 0.10)
@@ -21,6 +23,7 @@ VERDICT TIERS (5 levels):
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from gemini_client import get_full_result, prime_mega_cache
 from analyzers import (
     criterion1_domain,
     criterion2_emotional,
@@ -38,6 +41,15 @@ WEIGHTS = {
     "author":    0.15,
     "content":   0.10,
     "mdm":       0.10,
+}
+
+LABELS = {
+    "domain":    "Website Trustworthiness",
+    "emotional": "Sensationalism & Clickbait",
+    "factual":   "Fact-Checking & Accuracy",
+    "author":    "Author Verifiability",
+    "content":   "Content Quality",
+    "mdm":       "Threat Classification",
 }
 
 # ── Trusted institutional source domains ────────────────────────────────────
@@ -92,6 +104,7 @@ def _apply_trusted_source_boost(results: dict, domain: str) -> dict:
         results["author"] = {
             **results["author"],
             "score": 80,
+            "is_na": False,
             "reason": "Institutional/government source — organizational attribution "
                       "is standard practice. No personal byline is expected or required "
                       "for government publications."
@@ -150,6 +163,14 @@ def _apply_trusted_source_boost(results: dict, domain: str) -> dict:
     return results
 
 
+def _weighted_score(results: dict) -> int:
+    """Weighted average, leaving out anything marked N/A."""
+    used = [k for k in WEIGHTS if not results[k].get("is_na")]
+    if not used:
+        return 50
+    return round(sum(results[k]["score"] * WEIGHTS[k] for k in used) / sum(WEIGHTS[k] for k in used))
+
+
 def _run_criterion_safely(name: str, func, *args) -> dict:
     """
     Runs a single criterion function with error protection.
@@ -161,10 +182,13 @@ def _run_criterion_safely(name: str, func, *args) -> dict:
         result["name"] = name
         return result
     except Exception as e:
+        print(f"[ERROR] {name} check: {e}")
         return {
             "name": name,
             "score": 50,
-            "reason": f"Could not verify — treated as neutral ({str(e)[:60]})",
+            "reason": "This check hit an error, so it was left out.",
+            "is_na": True,
+            "badge_text": "Not checked",
             "error": True
         }
 
@@ -183,12 +207,9 @@ def run_all(article_data: dict) -> dict:
     authors = article_data.get("authors", [])
     author_name = authors[0] if authors else ""
 
-    # ── Single mega Gemini call — covers ALL criteria + final score ───────────
-    # One call replaces what was previously 5 separate Gemini calls:
-    #   criteria 2, 4, 5, 6 AI parts + criterion 3 fact-check + final score.
-    # Each criterion reads its result from the cache via get_batch_result().
-    from gemini_client import prime_mega_cache
-    prime_mega_cache(article_text, title, author_name)
+    # One AI call covers criteria 2 to 6. Each one reads its own part of the answer.
+    ai_ok = prime_mega_cache(article_text, title, author_name, domain,
+                             str(article_data.get("publish_date") or ""))
 
     # Define all 6 tasks
     tasks = [
@@ -212,41 +233,30 @@ def run_all(article_data: dict) -> dict:
             key = future_to_key[future]
             results[key] = future.result()
 
-    # Apply trusted-source adjustments (e.g. for canada.ca, cbc.ca)
-    results = _apply_trusted_source_boost(results, domain)
+    # Trusted sources only get their boost once the article was actually checked
+    if ai_ok:
+        results = _apply_trusted_source_boost(results, domain)
 
-    # Calculate the weighted final score (as a fallback if Gemini fails)
-    fallback_score = sum(
-        results[key]["score"] * WEIGHTS[key]
-        for key in WEIGHTS
-    )
-    fallback_score = int(round(fallback_score))
+    # The score always comes from this math. The AI's own total often
+    # disagreed with the scores it gave each part.
+    final_score = _weighted_score(results)
 
-    # Read final score from the mega cache (already computed in the single call above).
-    # Falls back to the weighted math if the mega call failed.
-    from gemini_client import get_batch_result
-    mega = get_batch_result(article_text, title, "_self")  # "_self" returns root dict
-    if mega is None:
-        # get_batch_result doesn't support root access — fetch from cache directly
-        import gemini_client, hashlib
-        cache_key = hashlib.md5((article_text[:3000] + title).encode()).hexdigest()
-        mega = gemini_client._batch_cache.get(cache_key)
-
-    # Always use weighted math for final_score — AI-generated final_score
-    # is often inconsistent with its own criteria scores (e.g. rates a
-    # criterion 86/100 but gives overall 58). Trust the math, not the AI.
-    final_score = fallback_score
-    verdict_subtext_base = mega.get("verdict_subtext") if mega else None
-    neutral_summary = mega.get("neutral_summary", "") if mega else ""
+    ai = get_full_result(article_text, title)
+    verdict_subtext_base = ai.get("verdict_subtext")
+    neutral_summary = ai.get("neutral_summary", "")
 
     # ── Check for undeterminable content (religious, purely subjective, etc.) ──
     # If the AI flagged this content as having NO verifiable factual claims,
     # override the verdict to "Undeterminable" — the credibility score is
     # meaningless for content that is entirely belief-based or opinion-only.
-    is_undeterminable = mega.get("is_undeterminable", False) if mega else False
-    undeterminable_reason = mega.get("undeterminable_reason", "") if mega else ""
+    is_undeterminable = ai.get("is_undeterminable") is True
+    undeterminable_reason = ai.get("undeterminable_reason", "")
 
-    if is_undeterminable:
+    if not ai_ok:
+        verdict = "Couldn't Finish"
+        verdict_subtext = "The AI checks aren't responding right now, so there's no score for this one. Try again in a few minutes."
+        verdict_class = "v-undeterminable"
+    elif is_undeterminable:
         verdict = "Undeterminable"
         verdict_subtext = (
             undeterminable_reason
@@ -282,62 +292,17 @@ def run_all(article_data: dict) -> dict:
     mdm_classification = results.get("mdm", {}).get("classification", "Unsustainable")
     core_claim = results.get("factual", {}).get("core_claim", "")
 
-    # Format criteria for the frontend
     criteria_display = [
         {
-            "key":    "domain",
-            "label":  "Website Trustworthiness",
-            "weight": "20%",
-            "score":  results["domain"]["score"],
-            "reason": results["domain"]["reason"],
-            "is_na":  results["domain"].get("is_na", False),
-            "badge_text": results["domain"].get("badge_text", ""),
-        },
-        {
-            "key":    "emotional",
-            "label":  "Sensationalism & Clickbait",
-            "weight": "20%",
-            "score":  results["emotional"]["score"],
-            "reason": results["emotional"]["reason"],
-            "is_na":  results["emotional"].get("is_na", False),
-            "badge_text": results["emotional"].get("badge_text", ""),
-        },
-        {
-            "key":    "factual",
-            "label":  "Fact-Checking & Accuracy",
-            "weight": "25%",
-            "score":  results["factual"]["score"],
-            "reason": results["factual"]["reason"],
-            "is_na":  results["factual"].get("is_na", False),
-            "badge_text": results["factual"].get("badge_text", ""),
-        },
-        {
-            "key":    "author",
-            "label":  "Author Verifiability",
-            "weight": "15%",
-            "score":  results["author"]["score"],
-            "reason": results["author"]["reason"],
-            "is_na":  results["author"].get("is_na", False),
-            "badge_text": results["author"].get("badge_text", ""),
-        },
-        {
-            "key":    "content",
-            "label":  "Content Quality",
-            "weight": "10%",
-            "score":  results["content"]["score"],
-            "reason": results["content"]["reason"],
-            "is_na":  results["content"].get("is_na", False),
-            "badge_text": results["content"].get("badge_text", ""),
-        },
-        {
-            "key":    "mdm",
-            "label":  "Threat Classification",
-            "weight": "10%",
-            "score":  results["mdm"]["score"],
-            "reason": results["mdm"]["reason"],
-            "is_na":  results["mdm"].get("is_na", False),
-            "badge_text": results["mdm"].get("badge_text", ""),
-        },
+            "key":        key,
+            "label":      label,
+            "weight":     f"{WEIGHTS[key]:.0%}",
+            "score":      results[key]["score"],
+            "reason":     results[key]["reason"],
+            "is_na":      results[key].get("is_na", False),
+            "badge_text": results[key].get("badge_text", ""),
+        }
+        for key, label in LABELS.items()
     ]
 
     return {
@@ -346,6 +311,7 @@ def run_all(article_data: dict) -> dict:
         "verdict_subtext":   verdict_subtext,
         "verdict_class":     verdict_class,
         "is_undeterminable": is_undeterminable,
+        "ai_available":      ai_ok,
         "mdm_classification": mdm_classification,
         "core_claim":        core_claim,
         "neutral_summary":   neutral_summary,

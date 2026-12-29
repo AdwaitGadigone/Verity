@@ -20,7 +20,7 @@ WHAT IT CHECKS (3 sub-checks):
 """
 
 import re                        # Regular expressions for pattern matching
-from gemini_client import call_gemini, get_batch_result  # Our shared Gemini API connection
+from gemini_client import get_batch_result  # Our shared Gemini API connection
 
 # Generic/fake bylines that don't identify a real person
 GENERIC_BYLINES = [
@@ -62,42 +62,16 @@ def _score_byline(authors: list) -> tuple:
 
 
 # ── SUB-CHECK 2: Author Verifiability ────────────────────────────────────────
-def _score_author_verifiability(author_name: str, text: str) -> tuple:
+def _score_author_verifiability(author_name: str, text: str, title: str) -> tuple:
     """
-    Uses Gemini to assess whether the author name looks like a real person.
-    Checks the batch cache first (primed by scorer.py) before making a new call.
-
-    Returns (score 0-100, reason).
+    Reads whether the AI thinks the author is a real person.
+    Returns (score 0-100, reason), or (None, "") if the AI didn't answer.
     """
-    if not author_name:
-        return 40, "Author verifiability check skipped -- no author name available"
-
-    # Check batch cache first
-    cached = get_batch_result(text, "", "author")
+    cached = get_batch_result(text, title, "author")
     if cached and "score" in cached:
         score = max(0, min(100, int(cached["score"])))
         return score, cached.get("reason", "Author verifiability assessed")
-
-    # Fallback: direct Gemini call
-    prompt = f"""
-You are helping a Canadian misinformation detection tool evaluate author credibility.
-
-Author name: "{author_name}"
-Article excerpt (first 300 chars): "{text[:300]}"
-
-Assess whether this appears to be a real, identifiable journalist or a pseudonym/fake name.
-
-Respond with ONLY valid JSON:
-{{"score": <0-100>, "reason": "<2-3 short sentences explaining the author assessment>"}}
-
-Score guide: 80-100 = clearly real journalist, 50-79 = likely real but unconfirmed,
-0-49 = appears to be a pseudonym or fake name
-"""
-    result = call_gemini(prompt)
-    if result and "score" in result:
-        score = max(0, min(100, int(result["score"])))
-        return score, result.get("reason", "Author verifiability assessed")
-    return 50, "Could not verify author identity -- treated as neutral"
+    return None, ""
 
 
 # ── SUB-CHECK 3: Source Citations ────────────────────────────────────────────
@@ -187,15 +161,14 @@ def analyze(article_data: dict) -> dict:
     # Run all 3 sub-checks
     byline_score, byline_reason = _score_byline(authors)
     author_name = authors[0] if authors else ""
-    verif_score, verif_reason = _score_author_verifiability(author_name, text)
+    verif_score, verif_reason = _score_author_verifiability(author_name, text, article_data.get("title", ""))
     citation_score, citation_reason = _score_source_citations(text)
 
-    # Combine — citations get highest weight (most verifiable signal)
-    final_score = int(round(
-        byline_score * 0.35 +
-        verif_score * 0.25 +
-        citation_score * 0.40
-    ))
+    # Citations get the most weight because they're the easiest to verify
+    parts = [(byline_score, 0.35), (citation_score, 0.40)]
+    if verif_score is not None:
+        parts.append((verif_score, 0.25))
+    final_score = round(sum(s * w for s, w in parts) / sum(w for _, w in parts))
 
     # Pick the most important finding
     if byline_score < 30:

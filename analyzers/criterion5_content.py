@@ -21,7 +21,7 @@ WHAT IT CHECKS (3 sub-checks):
 """
 
 import re                        # Regular expressions for pattern matching
-from gemini_client import call_gemini, get_batch_result  # Our shared Gemini API connection
+from gemini_client import get_batch_result  # Our shared Gemini API connection
 
 
 # ── SUB-CHECK 1: Design Quality Markers ──────────────────────────────────────
@@ -82,47 +82,16 @@ def _check_design_markers(homepage_html: str) -> tuple:
 
 
 # ── SUB-CHECK 2: Factual vs Emotional Content ───────────────────────────────
-def _check_factual_vs_emotional_content(text: str) -> tuple:
+def _check_factual_vs_emotional_content(text: str, title: str) -> tuple:
     """
-    Uses Gemini to assess whether the article is primarily FACTUAL or EMOTIONAL.
-    Checks the batch cache first (primed by scorer.py) before making a new call.
-
-    Returns (score 0-100, reason). 100 = all factual, 0 = pure emotional.
+    Reads the AI's take on how factual the writing is.
+    Returns (score 0-100, reason), or (None, "") if the AI didn't answer.
     """
-    if not text:
-        return 50, "Content integrity check unavailable -- treated as neutral"
-
-    # Check batch cache first
-    cached = get_batch_result(text, "", "content")
+    cached = get_batch_result(text, title, "content")
     if cached and "score" in cached:
         score = max(0, min(100, int(cached["score"])))
         return score, cached.get("reason", "Content integrity assessed")
-
-    # Fallback: direct Gemini call
-    prompt = f"""
-You are evaluating article content integrity for a Canadian misinformation detection tool.
-
-Assess whether the following article presents factual, verifiable information,
-or relies primarily on emotional appeals or sensational language with little factual substance.
-
-Article text (first 1500 characters):
-{text[:1500]}
-
-Rate from 0 to 100 where:
-- 100 = Entirely factual -- concrete data, events, quotes, verifiable claims
-- 70 = Mostly factual with some opinion/editorial
-- 50 = Equal mix of fact and emotional content
-- 30 = Mostly emotional/opinion with few facts
-- 0 = Pure emotional appeal -- no factual substance at all
-
-Respond with ONLY valid JSON:
-{{"score": <0-100>, "reason": "<2-3 short sentences explaining the content balance and any bias>"}}
-"""
-    result = call_gemini(prompt)
-    if result and "score" in result:
-        score = max(0, min(100, int(result["score"])))
-        return score, result.get("reason", "Content integrity assessed")
-    return 50, "Could not assess content integrity -- treated as neutral"
+    return None, ""
 
 
 # ── SUB-CHECK 3: Image Integrity Flag ────────────────────────────────────────
@@ -162,18 +131,26 @@ def analyze(article_data: dict) -> dict:
 
     # Run sub-checks
     design_score, design_reason = _check_design_markers(homepage_html)
-    content_score, content_reason = _check_factual_vs_emotional_content(text)
+    content_score, content_reason = _check_factual_vs_emotional_content(text, article_data.get("title", ""))
     image_flag = _flag_images(homepage_html)
 
-    # Combine — content quality gets higher weight since design check
-    # only works when we have HTML
-    final_score = int(round(
-        design_score * 0.35 +
-        content_score * 0.65
-    ))
+    # Pasted text has no page design to judge, and the AI might not have answered
+    parts = []
+    if homepage_html:
+        parts.append((design_score, 0.35))
+    if content_score is not None:
+        parts.append((content_score, 0.65))
+    if not parts:
+        return {
+            "score": 50,
+            "reason": "The AI content check didn't run, and pasted text has no page design to look at.",
+            "is_na": True,
+            "badge_text": "Not checked",
+        }
+    final_score = round(sum(s * w for s, w in parts) / sum(w for _, w in parts))
 
     # Pick the most important finding
-    if design_score < 30:
+    if content_score is None or (homepage_html and design_score < 30):
         reason = design_reason
     else:
         reason = content_reason

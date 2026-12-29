@@ -16,3 +16,5 @@ Thumbs.db
 .env
 .vercel
 .env*.local
+*.log
+.pytest_cache/

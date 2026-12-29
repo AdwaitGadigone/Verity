@@ -33,7 +33,6 @@ let currentMode = "url";        // "url" or "text"
 let lastResult = null;          // stored for voice readout
 let currentAudio = null;        // currently-playing Audio object (verdict/follow-up)
 let summaryAudio = null;        // currently-playing Audio object (summary)
-let isPlayingExplain = false;   // true while a follow-up is playing
 
 // ── Criterion icons (matched to key names from scorer.py) ────────
 const CRITERION_ICONS = {
@@ -88,7 +87,6 @@ function goToLanding() {
   if (currentAudio) { currentAudio.pause(); currentAudio = null; }
   if (summaryAudio) { summaryAudio.pause(); summaryAudio = null; }
   lastResult = null;
-  isPlayingExplain = false;
   showSection("landing-section");
   window.scrollTo({ top: 0, behavior: "smooth" });
   // Trigger demo bar animations again
@@ -152,12 +150,12 @@ async function runAnalysis() {
     lastResult = data;
     renderResults(data);
     showSection("results-section");
-    showFollowUpButtons();
-    loadHistory();  // Refresh history sidebar with the new result
+    saveToHistory(data, currentMode === "url" ? input.trim() : "");
+    loadHistory();
 
   } catch (err) {
     showSection("input-section");
-    showError("Network error — is the Flask server running? (" + err.message + ")");
+    showError("Couldn't reach Verity. Check your connection and try again.");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -186,6 +184,9 @@ function renderResults(data) {
     }
   }
 
+  // No score if the content can't be judged, or the AI didn't answer
+  const noScore = data.is_undeterminable || data.ai_available === false;
+
   // ── Verdict banner class (controls colour) ───────────────────
   const vc = data.verdict_class || "v-questionable";
   const banner = el("verdict-banner");
@@ -194,11 +195,7 @@ function renderResults(data) {
   // ── Undeterminable notice ─────────────────────────────────────
   const undeterminableNotice = el("undeterminable-notice");
   if (undeterminableNotice) {
-    if (data.is_undeterminable) {
-      undeterminableNotice.style.display = "block";
-    } else {
-      undeterminableNotice.style.display = "none";
-    }
+    undeterminableNotice.style.display = data.is_undeterminable ? "flex" : "none";
   }
 
   // ── Verdict fields ────────────────────────────────────────────
@@ -206,11 +203,13 @@ function renderResults(data) {
   // Score is animated by the gauge — initialise to 0, animateGauge counts it up
   const scoreEl = el("result-score");
   if (scoreEl) scoreEl.textContent = "0";
+  const badge = el("result-mdm-badge");
+  if (badge) badge.style.display = data.ai_available === false ? "none" : "";
   setText("result-mdm-badge", "Classified as: " + (data.mdm_classification || "Unknown"));
   setText("result-verdict-subtext", data.verdict_subtext || "");
 
   // Animate the semicircular gauge after a short delay (lets the section paint first)
-  setTimeout(() => animateGauge(data.final_score || 0, vc, data.is_undeterminable), 120);
+  setTimeout(() => animateGauge(data.final_score || 0, vc, noScore), 120);
 
   // ── Core claim ────────────────────────────────────────────────
   const claimSection = el("core-claim-section");
@@ -398,14 +397,14 @@ async function readVerdictAloud() {
   if (speakBtn) { speakBtn.disabled = true; speakBtn.textContent = "Generating audio…"; }
 
   // Pick the weakest criterion to highlight in the readout
-  const criteria = lastResult.criteria || [];
+  const criteria = (lastResult.criteria || []).filter(c => !c.is_na);
   const weakest = criteria.length
     ? criteria.reduce((min, c) => c.score < min.score ? c : min, criteria[0])
     : null;
 
   const speechText =
     "Verity analysis complete. " +
-    (lastResult.is_undeterminable 
+    (lastResult.is_undeterminable || lastResult.ai_available === false
       ? "This content has a credibility score of Not Applicable and is rated " 
       : "This content scored " + lastResult.final_score + " out of 100 and is rated ") +
     lastResult.verdict + ". " +
@@ -535,11 +534,8 @@ function resetToInput() {
   if (currentAudio) { currentAudio.onended = null; currentAudio.pause(); currentAudio = null; }
   if (summaryAudio) { summaryAudio.onended = null; summaryAudio.pause(); summaryAudio = null; }
   lastResult = null;
-  isPlayingExplain = false;
   const ui = el("url-input"); if (ui) ui.value = "";
   const ti = el("text-input"); if (ti) ti.value = "";
-  const followup = el("followup-buttons");
-  if (followup) followup.style.display = "none";
   document.querySelectorAll(".error-banner").forEach(b => b.remove());
   // Clear loading checklist done-state for the next analysis
   ["lc-domain","lc-emotional","lc-factual","lc-author","lc-content","lc-mdm"]
@@ -579,68 +575,40 @@ function esc(str) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// ELEVENLABS FOLLOW-UP (conversational voice questions)
+// HISTORY — recent analyses, kept in this browser only
 // ══════════════════════════════════════════════════════════════════
-async function askFollowUp(questionType) {
-  if (!lastResult || isPlayingExplain) return;
+const HISTORY_KEY = "verity-history";
 
-  isPlayingExplain = true;
-  const stopBtn = el("stop-btn");
-  if (stopBtn) stopBtn.style.display = "inline-block";
-
-  // Dim the follow-up buttons while loading
-  document.querySelectorAll(".followup-btn").forEach(b => {
-    b.disabled = true;
-    b.style.opacity = "0.5";
-  });
-
+function readHistory() {
   try {
-    const response = await fetch("/explain", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question_type: questionType, verdict_data: lastResult }),
-    });
-
-    if (!response.ok) throw new Error("Explain failed (HTTP " + response.status + ")");
-
-    const audioBlob = await response.blob();
-    const audioUrl = URL.createObjectURL(audioBlob);
-
-    if (currentAudio) { currentAudio.pause(); currentAudio = null; }
-
-    currentAudio = new Audio(audioUrl);
-    currentAudio.play();
-    currentAudio.onended = () => {
-      URL.revokeObjectURL(audioUrl);
-      currentAudio = null;
-      isPlayingExplain = false;
-      if (stopBtn) stopBtn.style.display = "none";
-      document.querySelectorAll(".followup-btn").forEach(b => {
-        b.disabled = false;
-        b.style.opacity = "1";
-      });
-    };
-  } catch (err) {
-    isPlayingExplain = false;
-    if (stopBtn) stopBtn.style.display = "none";
-    document.querySelectorAll(".followup-btn").forEach(b => {
-      b.disabled = false;
-      b.style.opacity = "1";
-    });
-    alert("Follow-up unavailable: " + err.message);
+    return JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
+  } catch (_) {
+    return [];
   }
 }
 
-
-// ══════════════════════════════════════════════════════════════════
-// HISTORY — load and render recent analyses
-// ══════════════════════════════════════════════════════════════════
-async function loadHistory() {
+function saveToHistory(data, url) {
+  if (data.ai_available === false) return;
+  const item = {
+    url: url,
+    title: data.article_title || "Pasted text",
+    verdict: data.verdict,
+    verdict_class: data.verdict_class,
+    final_score: data.final_score,
+    is_undeterminable: data.is_undeterminable,
+  };
+  const others = readHistory().filter(h => !url || h.url !== url);
   try {
-    const response = await fetch("/history");
-    if (!response.ok) return;
-    const items = await response.json();
-    if (!items || items.length === 0) return;
+    localStorage.setItem(HISTORY_KEY, JSON.stringify([item, ...others].slice(0, 20)));
+  } catch (_) {
+    // Private browsing can block storage, which is fine
+  }
+}
+
+function loadHistory() {
+  try {
+    const items = readHistory();
+    if (items.length === 0) return;
 
     const container = el("history-container");
     const list = el("history-list");
@@ -700,15 +668,6 @@ function toggleSummary() {
   const isVisible = body.style.display !== "none";
   body.style.display = isVisible ? "none" : "block";
   btn.textContent = isVisible ? "Show" : "Hide";
-}
-
-
-// ══════════════════════════════════════════════════════════════════
-// Show follow-up buttons after verdict is rendered
-// ══════════════════════════════════════════════════════════════════
-function showFollowUpButtons() {
-  const followup = el("followup-buttons");
-  if (followup) followup.style.display = "block";
 }
 
 

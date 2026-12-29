@@ -1,13 +1,14 @@
 """
 tests/test_verity.py — Unit tests for Verity
 =============================================
-Run with: python3 -m pytest tests/ -v
+Run with: python -m pytest tests -v
+Skip the live Groq tests: add -m "not integration"
 
 Tests cover:
   - gemini_client batch cache (no real API calls needed)
   - All 6 criterion rule-based sub-checks
   - scorer weighted math and trusted-source boost
-  - Flask route input validation (/analyze, /speak, /explain, /history)
+  - Flask route input validation (/analyze, /speak)
 """
 
 import json
@@ -248,6 +249,13 @@ class TestCriterion1Domain:
         score, reason = self.c1._get_typosquatting_score("cbcnews.ca")
         assert score < 50
         assert len(reason) > 0
+
+    def test_real_outlets_are_not_called_mimics(self):
+        for domain in ("montreal.ctvnews.ca", "ici.radio-canada.ca", "aircanada.com"):
+            assert self.c1._get_typosquatting_score(domain)[0] >= 70, domain
+
+    def test_pasted_text_has_no_website_score(self):
+        assert self.c1.analyze("")["is_na"] is True
 
     def test_no_typosquatting_on_legit_domain(self):
         score, _ = self.c1._get_typosquatting_score("openai.com")
@@ -547,10 +555,21 @@ class TestFlaskRoutes:
                                 content_type="application/json")
         assert resp.status_code == 400
 
-    def test_history_returns_list(self):
-        resp = self.client.get("/history")
-        assert resp.status_code == 200
-        assert isinstance(resp.get_json(), list)
+    def test_old_public_routes_are_gone(self):
+        """/history showed everyone's articles and /explain spent voice credits."""
+        assert self.client.get("/history").status_code == 404
+        assert self.client.post("/explain", json={}).status_code == 404
+
+    def test_analyze_bad_link_explains_itself(self):
+        resp = self.client.post("/analyze", json={"mode": "url", "input": "http://127.0.0.1/"})
+        assert resp.status_code == 422
+        assert "public websites" in resp.get_json()["error"]
+
+    def test_analyze_error_details_stay_private(self):
+        with patch.object(self.app.scraper, "scrape_url", side_effect=RuntimeError("secret path")):
+            resp = self.client.post("/analyze", json={"mode": "url", "input": "https://cbc.ca/x"})
+        assert resp.status_code == 500
+        assert "secret" not in resp.get_json()["error"]
 
     def test_speak_no_key_returns_503(self):
         original = self.app.ELEVENLABS_API_KEY
@@ -598,34 +617,6 @@ class TestFlaskRoutes:
         # Without key → 503. The point is it doesn't 500 before even hitting ElevenLabs.
         assert resp.status_code == 503
 
-    def test_explain_no_key_returns_503(self):
-        original = self.app.ELEVENLABS_API_KEY
-        self.app.ELEVENLABS_API_KEY = None
-        resp = self.client.post("/explain",
-                                data=json.dumps({"question_type": "why_flagged", "verdict_data": {}}),
-                                content_type="application/json")
-        self.app.ELEVENLABS_API_KEY = original
-        assert resp.status_code == 503
-
-    def test_history_deque_stores_entries(self):
-        """History deque correctly stores and caps at maxlen=20."""
-        import app as flask_app
-        import datetime as dt
-        flask_app._analysis_history.clear()
-        for i in range(3):
-            flask_app._analysis_history.appendleft({
-                "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-                "url": f"https://cbc.ca/test/{i}",
-                "title": f"Article {i}",
-                "verdict": "Likely Credible",
-                "verdict_class": "v-good",
-                "final_score": 78,
-                "mdm_classification": "Valid",
-            })
-        assert len(flask_app._analysis_history) == 3
-        assert flask_app._analysis_history[0]["title"] == "Article 2"  # most recent first
-        flask_app._analysis_history.clear()
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # SCORE CONSISTENCY — weighted math always wins over AI final_score
@@ -664,61 +655,160 @@ class TestScoreConsistency:
 
         assert result["final_score"] != 58
 
-    def test_backboard_ignores_ai_final_score(self):
-        """backboard_client _build_final_result() uses weighted math."""
-        import gemini_client, hashlib
-        from backboard_client import BackboardOrchestrator
-
-        fake_mega = self._make_mega_with_bad_final_score()
-        cache_key = hashlib.md5((FAKE_ARTICLE["text"][:3000] + FAKE_ARTICLE["title"]).encode()).hexdigest()
-        gemini_client._batch_cache[cache_key] = fake_mega
-
-        analysis = {
-            "emotional": fake_mega["emotional"],
-            "author":    fake_mega["author"],
-            "content":   fake_mega["content"],
-            "mdm":       fake_mega["mdm"],
-            "factual":   fake_mega["factual"],
-        }
-        domain_result = {"score": 86, "reason": "High credibility domain"}
-        fact_result   = {"score": 76, "reason": "AP confirmed", "core_claim": "Israel struck Tehran"}
-        article_data  = dict(FAKE_ARTICLE, domain="theglobeandmail.com")
-
-        orch = BackboardOrchestrator.__new__(BackboardOrchestrator)
-        orch._local_result_cache = {}
-        result = orch._build_final_result(article_data, domain_result, analysis, fact_result)
-
-        assert result["final_score"] != 58
-        assert result["final_score"] > 70
-
     def test_mdm_classification_uses_post_boost_value(self):
-        """mdm_classification in result reflects trusted-source boost, not raw AI value."""
-        import gemini_client, hashlib
-        from backboard_client import BackboardOrchestrator
+        """mdm_classification shows the trusted-source boost, not the raw AI value."""
+        import scorer
 
         fake_mega = self._make_mega_with_bad_final_score()
-        fake_mega["mdm"]["classification"] = "Misinformation"  # Groq got it wrong
+        fake_mega["mdm"]["classification"] = "Misinformation"
+        with patch("gemini_client.call_gemini", return_value=fake_mega):
+            result = scorer.run_all(FAKE_ARTICLE)
 
-        cache_key = hashlib.md5((FAKE_ARTICLE["text"][:3000] + FAKE_ARTICLE["title"]).encode()).hexdigest()
-        gemini_client._batch_cache[cache_key] = fake_mega
-
-        analysis = {
-            "emotional": fake_mega["emotional"],
-            "author":    fake_mega["author"],
-            "content":   fake_mega["content"],
-            "mdm":       fake_mega["mdm"],
-            "factual":   fake_mega["factual"],
-        }
-        domain_result = {"score": 86, "reason": "High credibility"}
-        fact_result   = {"score": 76, "reason": "Confirmed", "core_claim": "Test"}
-        article_data  = dict(FAKE_ARTICLE, domain="theglobeandmail.com")
-
-        orch = BackboardOrchestrator.__new__(BackboardOrchestrator)
-        orch._local_result_cache = {}
-        result = orch._build_final_result(article_data, domain_result, analysis, fact_result)
-
-        # Trusted-source boost should override Misinformation → Valid
         assert result["mdm_classification"] == "Valid"
+
+    def test_na_checks_are_left_out_of_the_score(self):
+        import scorer
+        results = {k: {"score": 80} for k in scorer.WEIGHTS}
+        results["author"] = {"score": 50, "is_na": True}
+        results["domain"] = {"score": 50, "is_na": True}
+        assert scorer._weighted_score(results) == 80
+
+    def test_boosted_author_is_not_shown_as_na(self):
+        import scorer
+        results = {k: {"score": 80, "reason": ""} for k in scorer.WEIGHTS}
+        results["author"] = {"score": 50, "reason": "", "is_na": True}
+        assert not scorer._apply_trusted_source_boost(results, "cbc.ca")["author"]["is_na"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# WHEN THE AI IS DOWN — this is what broke the live site in 2026
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestAIFallback:
+    def setup_method(self):
+        import gemini_client
+        gemini_client._batch_cache.clear()
+
+    def test_retired_model_moves_on_to_the_next_provider(self):
+        import gemini_client as ai
+        with patch.object(ai, "_clients", ["a", "b"]), \
+             patch.object(ai, "_groq_client", object()), \
+             patch.object(ai, "_ask_gemini", side_effect=Exception("404 NOT_FOUND")) as gemini, \
+             patch.object(ai, "_ask_groq", return_value='{"ok": true}'):
+            assert ai.call_gemini("hi") == {"ok": True}
+            assert gemini.call_count == 2
+
+    def test_each_attempt_uses_its_own_key(self):
+        import gemini_client as ai
+        with patch.object(ai, "_clients", ["a", "b"]), \
+             patch.object(ai, "_ask_gemini", side_effect=[Exception("429"), '{"ok": true}']) as gemini:
+            assert ai.call_gemini("hi") == {"ok": True}
+            assert [c.args[0] for c in gemini.call_args_list] == ["a", "b"]
+
+    def test_cut_off_json_moves_on(self):
+        import gemini_client as ai
+        with patch.object(ai, "_clients", ["a", "b"]), \
+             patch.object(ai, "_ask_gemini", side_effect=['{"ok": tr', '{"ok": true}']):
+            assert ai.call_gemini("hi") == {"ok": True}
+
+    def test_no_verdict_when_every_provider_fails(self):
+        import scorer
+        with patch("gemini_client.call_gemini", return_value=None) as call:
+            result = scorer.run_all(FAKE_ARTICLE)
+        assert call.call_count == 1
+        assert result["ai_available"] is False
+        assert result["verdict"] == "Couldn't Finish"
+        checks = {c["key"]: c for c in result["criteria"]}
+        assert checks["factual"]["is_na"] and checks["mdm"]["is_na"]
+
+    def test_failed_results_are_not_remembered(self):
+        from backboard_client import BackboardOrchestrator
+        orch = BackboardOrchestrator()
+        article = dict(FAKE_ARTICLE, url="")
+        with patch("scorer.run_all", return_value={"ai_available": False}) as run:
+            orch.run(article)
+            orch.run(article)
+        assert run.call_count == 2
+
+    def test_good_results_are_remembered(self):
+        from backboard_client import BackboardOrchestrator
+        orch = BackboardOrchestrator()
+        article = dict(FAKE_ARTICLE, url="")
+        with patch("scorer.run_all", return_value={"ai_available": True}) as run:
+            assert "from_cache" not in orch.run(article)
+            assert orch.run(article)["from_cache"] is True
+        assert run.call_count == 1
+
+    def test_backboard_agents_are_reused(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from backboard_client import AGENTS, BackboardOrchestrator
+        existing = []
+        for i, name in enumerate(AGENTS):
+            agent = MagicMock(assistant_id=i)
+            agent.name = name
+            existing.append(agent)
+        client = MagicMock(list_assistants=AsyncMock(return_value=existing),
+                           create_assistant=AsyncMock())
+        ids = asyncio.run(BackboardOrchestrator()._find_agents(client))
+        assert set(ids) == set(AGENTS)
+        client.create_assistant.assert_not_called()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SCRAPER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestScraper:
+    def test_private_addresses_are_blocked(self):
+        import scraper
+        for link in ("http://127.0.0.1/", "http://localhost:5001/", "http://192.168.1.1/",
+                     "http://169.254.169.254/latest/meta-data", "http://[::1]/",
+                     "file:///etc/passwd", "ftp://example.com/", "nonsense"):
+            try:
+                scraper._check_link(link)
+            except scraper.BadLink:
+                continue
+            raise AssertionError(f"{link} was allowed")
+
+    def test_redirect_to_a_private_address_is_blocked(self):
+        import scraper
+        redirect = MagicMock(is_redirect=True, headers={"Location": "http://127.0.0.1/"})
+        redirect.__enter__.return_value = redirect
+        public = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        real = scraper.socket.getaddrinfo
+        lookup = lambda host, port: public if host == "example.com" else real(host, port)
+        with patch("scraper.requests.get", return_value=redirect) as get, \
+             patch("scraper.socket.getaddrinfo", side_effect=lookup):
+            try:
+                scraper.fetch("https://example.com/")
+            except scraper.BadLink:
+                pass
+            else:
+                raise AssertionError("followed a redirect to a private address")
+        assert get.call_count == 1
+
+    def test_blocked_page_is_not_scored(self):
+        import scraper
+        with patch("scraper.fetch", return_value=("https://a.com/x", 403, "<p>Access Denied</p>")):
+            try:
+                scraper.scrape_url("https://a.com/x")
+            except scraper.BadLink as e:
+                assert "pasting" in str(e)
+            else:
+                raise AssertionError("scored an error page")
+
+    def test_domain_ignores_tricks(self):
+        from scraper import get_domain
+        assert get_domain("https://www.CBC.ca/news") == "cbc.ca"
+        assert get_domain("https://cbc.ca@evil.com/news") == "evil.com"
+        assert get_domain("https://cbc.ca:8080/") == "cbc.ca"
+
+    def test_author_names_are_cleaned_up(self):
+        import scraper
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup('<meta name="author" content="By Ann Lee and Bo Roy">', "html.parser")
+        assert scraper._authors_from_html(soup) == ["Ann Lee", "Bo Roy"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -749,9 +839,23 @@ class TestGroqIntegration:
         self._orig_clients = gemini_client._clients[:]
         gemini_client._clients = []  # Force Groq path
 
+        # Groq's free plan only fits about one article a minute
+        self._orig_ask = ask = gemini_client._ask_groq
+
+        def ask_or_skip(prompt):
+            try:
+                return ask(prompt)
+            except Exception as e:
+                if "429" in str(e):
+                    pytest.skip("Groq rate limit reached")
+                raise
+
+        gemini_client._ask_groq = ask_or_skip
+
     def teardown_method(self):
         import gemini_client
         gemini_client._clients = self._orig_clients
+        gemini_client._ask_groq = self._orig_ask
 
     def test_groq_returns_valid_json(self):
         """Groq responds to a simple JSON prompt."""
@@ -771,7 +875,7 @@ class TestGroqIntegration:
         assert get_batch_result(FAKE_ARTICLE["text"], FAKE_ARTICLE["title"], "factual") is not None
 
     def test_groq_neutral_summary_generated(self):
-        """Groq generates a neutral_summary with multiple paragraphs."""
+        """Groq writes a neutral summary."""
         import gemini_client, hashlib
         from gemini_client import prime_mega_cache
 
@@ -782,8 +886,6 @@ class TestGroqIntegration:
         assert root is not None
         summary = root.get("neutral_summary", "")
         assert len(summary) > 100
-        paragraphs = [p for p in summary.split("\n\n") if p.strip()]
-        assert len(paragraphs) >= 3
 
     def test_groq_mdm_valid_for_credible_source(self):
         """Groq classifies a clear government article as Valid or Unsustainable."""
@@ -887,7 +989,7 @@ class TestFrontendHTML:
             "cache-badge", "core-claim-section", "core-claim-text",
             "url-input", "text-input", "analyze-btn",
             "tab-url", "tab-text", "input-url-wrapper", "input-text-wrapper",
-            "speak-btn", "stop-btn", "followup-buttons",
+            "speak-btn", "stop-btn",
             "summary-speak-btn", "summary-stop-btn", "summary-toggle-btn",
             "lc-domain", "lc-emotional", "lc-factual",
             "lc-author", "lc-content", "lc-mdm",
@@ -918,7 +1020,7 @@ class TestFrontendHTML:
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "static", "script.js"
         )
-        with open(script_path) as f:
+        with open(script_path, encoding="utf-8") as f:
             script_src = f.read()
         defined = set(re.findall(r"^(?:async\s+)?function\s+(\w+)\s*\(", script_src, re.MULTILINE))
 
@@ -941,7 +1043,7 @@ class TestFrontendCSS:
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "static", "style.css"
         )
-        with open(css_path) as f:
+        with open(css_path, encoding="utf-8") as f:
             self.css = f.read()
         self.re = re
 

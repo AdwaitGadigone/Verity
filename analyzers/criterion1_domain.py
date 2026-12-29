@@ -44,7 +44,7 @@ from bs4 import BeautifulSoup
 # ══════════════════════════════════════════════════════════════════════════════
 _MBFC_PATH = os.path.join(os.path.dirname(__file__), "..", "mbfc_data.json")
 try:
-    with open(_MBFC_PATH, "r") as f:
+    with open(_MBFC_PATH, encoding="utf-8") as f:
         _mbfc_raw = json.load(f)
     # Build a dict: domain → outlet info, for fast lookups
     # Example: {"cbc.ca": {"factual_reporting": "HIGH", ...}}
@@ -188,9 +188,15 @@ def _get_typosquatting_score(domain: str) -> tuple:
     if domain_lower in KNOWN_CANADIAN_DOMAINS:
         return 100, "Domain matches known legitimate Canadian outlet"
 
+    # So is anything under a known outlet, like montreal.ctvnews.ca
+    if any(domain_lower.endswith("." + known) for known in KNOWN_CANADIAN_DOMAINS):
+        return 100, "Part of a known legitimate Canadian outlet"
+
     # Check if the domain CONTAINS a known outlet's name but ISN'T the real one
     for known in KNOWN_CANADIAN_DOMAINS:
         known_name = known.split(".")[0]  # e.g. 'cbc' from 'cbc.ca'
+        if known_name in ("canada", "gc"):
+            continue  # too common: aircanada.com isn't pretending to be canada.ca
         if known_name in domain_lower and domain_lower != known:
             return 15, f"Domain appears to mimic '{known}' -- possible typosquatting"
 
@@ -290,6 +296,14 @@ def analyze(domain: str, homepage_html: str = "") -> dict:
     Returns:
         {"score": 0-100, "reason": "2-3 short sentences explaining the domain assessment"}
     """
+    if not domain:
+        return {
+            "score": 50,
+            "reason": "This was pasted in as text, so there's no website to check.",
+            "is_na": True,
+            "badge_text": "N/A",
+        }
+
     # ── GOVERNMENT DOMAIN SHORT-CIRCUIT ──────────────────────────────────────
     # Official Canadian Government domains (.gc.ca, .canada.ca) automatically
     # receive a perfect domain score. There is no need to check domain age,

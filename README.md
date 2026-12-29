@@ -4,8 +4,12 @@
 
 Verity is an AI-powered credibility analysis tool built for Canadians. It evaluates news articles and identifies misinformation, disinformation, and malinformation (MDM) using the **Canadian Centre for Cyber Security (ITSAP.00.300)** guidelines.
 
+| A real Statistics Canada release | A made-up story about ice water |
+| --- | --- |
+| ![Verity scoring a real release 93 out of 100](docs/real.png) | ![Verity scoring a made-up story 9 out of 100](docs/fake.png) |
+
 ## 🚀 How It Works
-- **Instant Analysis**: Submit a URL or paste text to get a Nuanced Credibility Score (0-100) instantly.
+- **Instant Analysis**: Submit a URL or paste text to get a credibility score from 0 to 100 in a few seconds.
 - **Undeterminable Content Detection**: Automatically flags subjective, opinionated, or religious content. If credibility cannot be objectively verified, Verity refuses to guess and explicitly scores it as **N/A**.
 - **Audio Verdicts**: Uses ElevenLabs AI to read explanations and neutral summaries out loud.
 - **Smart Memory**: Remembers past articles to save time and API quota.
@@ -26,11 +30,15 @@ Verity explicitly breaks down the credibility of any article across these 6 area
    - **Malinformation**: Information based in reality, but exaggerated or taken out of context to mislead or cause harm.
    - **Unsustainable**: Claims that cannot be objectively verified or disproved (like pure opinions).
 
+Every check shows its own score and the reason behind it. Anything that doesn't apply is marked N/A and left out of the total.
+
+![The six checks for the made-up story](docs/breakdown.png)
+
 ---
 
 ## 🛠️ Tech Stack
 - **Backend**: Python, Flask
-- **AI**: Google Gemini 2.0 Flash (Logic), ElevenLabs (Voice)
+- **AI**: Google Gemini Flash (Logic), Groq (Backup), ElevenLabs (Voice)
 - **AI Orchestration**: Backboard.io (Agents & RAG Memory)
 - **Frontend**: HTML5, Vanilla CSS, Vanilla JavaScript
 
@@ -50,8 +58,6 @@ Verity explicitly breaks down the credibility of any article across these 6 area
 3. **Configure Environment Variables**:
    Create a `.env` file in the root directory and add your API keys:
    ```env
-   # TruthLens API Keys
-   # These are shared among all team members
    GEMINI_API_KEY_1=your_key_here
    GEMINI_API_KEY_2=your_second_key_here
    GEMINI_API_KEY_3=your_third_key_here
@@ -65,6 +71,13 @@ Verity explicitly breaks down the credibility of any article across these 6 area
    python app.py
    ```
    Open `http://localhost:5001` in your browser.
+
+5. **Check it** (optional):
+   ```bash
+   python test_api.py          # do the AI keys work?
+   pip install pytest
+   python -m pytest tests -v   # run the tests
+   ```
 
 ## 👥 Meet the Team
 Developed for **Hack Canada 2026** by:

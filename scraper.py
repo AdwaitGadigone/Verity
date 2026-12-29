@@ -25,9 +25,13 @@ HOW IT WORKS:
      About Us / Contact pages)
 """
 
+import ipaddress
+import re
+import socket
+from urllib.parse import unquote, urljoin, urlparse
+
 import requests
-from urllib.parse import urlparse
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, UnicodeDammit
 
 # newspaper4k is a library that specializes in extracting article content
 # from news websites. It knows where to find the title, author, text, etc.
@@ -39,226 +43,177 @@ except ImportError:
     NEWSPAPER_AVAILABLE = False
 
 
+# Look like a normal browser, since a lot of news sites block scripts
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+MAX_PAGE_BYTES = 5_000_000
+MAX_REDIRECTS = 5
+MAX_TEXT_CHARS = 8000
+
+
+class BadLink(ValueError):
+    """The link can't be opened. The message is safe to show the user."""
+
+
 def get_domain(url: str) -> str:
-    """
-    Extracts just the domain name from a full URL.
+    """'https://www.cbc.ca/news/some-article' -> 'cbc.ca'"""
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
 
-    Example:
-      'https://www.cbc.ca/news/politics/some-article' → 'cbc.ca'
 
-    urlparse() breaks a URL into parts:
-      - scheme: 'https'
-      - netloc: 'www.cbc.ca'  (the network location = domain)
-      - path:   '/news/politics/some-article'
-
-    We remove 'www.' because 'www.cbc.ca' and 'cbc.ca' are the same site.
-    """
+def _check_link(url: str) -> None:
+    """Only public websites. Stops people using Verity to reach private networks."""
     parsed = urlparse(url)
-    domain = parsed.netloc.replace("www.", "")
-    return domain
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise BadLink("That doesn't look like a web link. It should start with https://")
+    try:
+        found = socket.getaddrinfo(parsed.hostname, None)
+    except (OSError, UnicodeError):
+        raise BadLink("Couldn't find that website. Check the link for typos.")
+    if not all(ipaddress.ip_address(info[4][0].split("%")[0]).is_global for info in found):
+        raise BadLink("Verity can only read public websites.")
+
+
+def fetch(url: str, timeout: int = 10) -> tuple:
+    """Downloads a page. Returns (final url, status code, html)."""
+    for _ in range(MAX_REDIRECTS + 1):
+        _check_link(url)
+        with requests.get(url, timeout=timeout, headers=HEADERS,
+                          allow_redirects=False, stream=True) as response:
+            if response.is_redirect:
+                url = urljoin(url, response.headers["Location"])
+                continue
+            body = b""
+            for chunk in response.iter_content(65536):
+                body += chunk
+                if len(body) >= MAX_PAGE_BYTES:
+                    break
+            stated = response.encoding if "charset" in response.headers.get("Content-Type", "") else None
+            html = UnicodeDammit(body, [stated] if stated else [], is_html=True).unicode_markup
+            return url, response.status_code, html or ""
+    raise BadLink("That link redirects too many times.")
+
+
+def _title_from_link(url: str) -> str:
+    """'/news/some-article-12345678.html' -> 'Some Article'"""
+    slug = urlparse(url).path.rstrip("/").split("/")[-1]
+    slug = re.sub(r"\.(html|php|aspx|jsp)$", "", slug, flags=re.IGNORECASE)
+    slug = re.sub(r"-\d{6,}", "", slug)
+    title = unquote(slug).replace("-", " ").title()
+    return title if len(title) > 3 else ""
+
+
+def _text_from_html(soup) -> str:
+    """Pulls the article text out by hand when newspaper4k can't."""
+    blocks = [p.get_text().strip() for p in soup.find_all("p") if p.get_text().strip()]
+
+    # Some sites (like Hindustan Times) keep the story in divs instead of <p> tags
+    names = ("detail", "story", "article-body", "content")
+    for div in soup.find_all("div", class_=lambda c: c and any(n in c.lower() for n in names)):
+        text = div.get_text(separator=" ", strip=True)
+        # Skip the huge wrappers that hold the whole page
+        if 50 < len(text) < 5000 and text not in blocks:
+            blocks.append(text)
+    return " ".join(blocks)
+
+
+def _authors_from_html(soup) -> list:
+    """Finds author names in the page's tags when newspaper4k misses them."""
+    found = [t.get("content") for name in ("author", "byl", "dc.creator")
+             for t in soup.find_all("meta", {"name": name})]
+    if not any(found):
+        found = [t.get("content") for t in soup.find_all("meta", {"property": "article:author"})]
+    if not any(found):
+        tags = soup.find_all("a", {"rel": "author"}) + \
+               soup.find_all(class_=lambda c: c and "author" in c.lower())
+        found = [t.get_text() for t in tags]
+
+    authors = []
+    for names in found:
+        for name in re.split(r",| and ", names or ""):
+            name = re.sub(r"^by\s+", "", name.strip(), flags=re.IGNORECASE)
+            # Skip links to author pages and whole bios
+            if name and not name.startswith("http") and len(name) < 60 and name not in authors:
+                authors.append(name)
+    return authors
 
 
 def scrape_url(url: str) -> dict:
     """
-    Main scraping function: given a URL, downloads the page and extracts
-    all the useful article information.
-
-    Returns a dictionary (dict) with these keys:
-      - title (str):        The article headline
-      - text (str):         The full article body text
-      - authors (list):     List of author names (may be empty)
-      - publish_date (str): When the article was published (may be None)
-      - domain (str):       The website domain (e.g. 'cbc.ca')
-      - url (str):          The original URL the user gave us
-      - homepage_html (str): Raw HTML of the site's homepage
-      - error (str or None): Error message if scraping partially failed
-
-    WHY A DICTIONARY?
-    All 6 criterion modules expect the SAME data format. By putting everything
-    in a dict, we can pass it to any criterion and it knows what to expect.
+    Downloads an article and pulls out the parts the six checks need.
+    Raises BadLink if the page can't be opened.
     """
-    # Start with an empty result — we'll fill in what we can
+    try:
+        final_url, status, html = fetch(url)
+    except requests.RequestException as e:
+        print(f"[Scraper] {type(e).__name__}: {e}")
+        raise BadLink("That website didn't respond. Try pasting the article text instead.")
+
+    # Otherwise the error page gets scored as if it were the article
+    if status in (404, 410):
+        raise BadLink("That page doesn't exist. Check the link.")
+    if status >= 400:
+        raise BadLink("That website wouldn't let Verity read the page. Try pasting the article text instead.")
+
     result = {
         "title": "",
         "text": "",
         "authors": [],
         "publish_date": None,
-        "domain": get_domain(url),
-        "url": url,
+        "domain": get_domain(final_url),  # after redirects, so short links work
+        "url": final_url,
         "homepage_html": "",
-        "error": None
+        "error": None,
     }
 
-    # ── STEP 1: Try newspaper4k first (best for news sites) ──────────────
-    # newspaper4k is smart — it can figure out where the article text is
-    # on most news websites. It handles different layouts automatically.
-    if NEWSPAPER_AVAILABLE:
+    # newspaper4k handles most news sites on its own
+    if NEWSPAPER_AVAILABLE and html:
         try:
-            # Create an Article object for this URL
-            article = Article(url)
-
-            # Download the webpage HTML
-            article.download()
-
-            # Parse it — newspaper4k reads the HTML and extracts the parts
+            article = Article(final_url)
+            article.download(input_html=html)
             article.parse()
-
-            # Save what newspaper4k found
             result["title"] = article.title or ""
             result["text"] = article.text or ""
             result["authors"] = article.authors or []
-
-            # Convert the date to a string if it exists
-            # (newspaper4k returns a datetime object, we need a string)
-            result["publish_date"] = (
-                str(article.publish_date) if article.publish_date else None
-            )
-
+            result["publish_date"] = str(article.publish_date) if article.publish_date else None
         except Exception as e:
-            # newspaper4k failed — that's okay, we'll try BeautifulSoup next
-            result["error"] = f"newspaper4k failed: {str(e)}"
+            print(f"[Scraper] newspaper4k failed: {e}")
 
-    # ── STEP 2: Extract text via BeautifulSoup if newspaper4k failed or returned too little text ─────
-    if not result["text"] or len(result["text"]) < 250:
-        try:
-            # Use standard browser headers to bypass blockages (like Akamai on Hindustan Times)
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9"
-            }
-            response = requests.get(url, timeout=10, headers=headers)
-            soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
 
-            # Try to get the title from the <title> tag or og:title
-            if not result["title"]:
-                og_title = soup.find("meta", property="og:title")
-                if og_title and og_title.get("content"):
-                    result["title"] = og_title.get("content")
-                elif soup.title:
-                    result["title"] = soup.title.string or ""
+    if len(result["text"]) < 250:
+        by_hand = _text_from_html(soup)
+        if len(by_hand) > len(result["text"]):
+            result["text"] = by_hand
 
-            # Check for Access Denied or empty titles and fallback to URL slug
-            current_title = str(result["title"]).lower() if result["title"] else ""
-            if not current_title or "access denied" in current_title or "cloudflare" in current_title:
-                import re
-                from urllib.parse import unquote
-                path = urlparse(url).path
-                path = re.sub(r'/+$', '', path)
-                slug = path.split('/')[-1]
-                slug = re.sub(r'\.(html|php|aspx|jsp)$', '', slug, flags=re.IGNORECASE)
-                slug = re.sub(r'-\d{6,}', '', slug)
-                fallback_title = unquote(slug).replace('-', ' ').title()
-                if fallback_title and len(fallback_title) > 3:
-                    result["title"] = fallback_title
+    if len(result["text"]) < 200:
+        summary = soup.find("meta", property="og:description")
+        summary = (summary.get("content") or "").strip() if summary else ""
+        if summary and summary not in result["text"]:
+            result["text"] = f"{summary} {result['text']}".strip()
 
-            # Find ALL <p> (paragraph) tags and combine their text
-            paragraphs = soup.find_all("p")
-            text_blocks = [p.get_text().strip() for p in paragraphs if p.get_text().strip()]
-            
-            # Many modern news sites (like Hindustan Times) put text in specific divs, not just <p> tags
-            # HT uses "storyParagraph" and "detailPage" classes
-            article_divs = soup.find_all("div", class_=lambda c: c and any(sub in str(c).lower() for sub in ["detail", "story", "article-body", "content", "storyparagraph"]))
-            for div in article_divs:
-                # Don't grab text from the whole massive page container, just the text blocks
-                # We skip huge divs that contain the entire page wrapper by looking at string length
-                div_text = div.get_text(separator=" ", strip=True)
-                if div_text and 50 < len(div_text) < 5000 and div_text not in text_blocks:
-                    text_blocks.append(div_text)
-            
-            # Overwrite the result text if we found more substantial content
-            fresh_text = " ".join(text_blocks)
-            if len(fresh_text) > len(result.get("text", "")):
-                result["text"] = fresh_text
-            
-            # If text is still suspiciously short, use the meta description
-            if len(result["text"]) < 200:
-                og_desc = soup.find("meta", property="og:description")
-                if og_desc and og_desc.get("content"):
-                    desc = og_desc.get("content").strip()
-                    if desc not in result["text"]:
-                        result["text"] = desc + ". " + result["text"]
+    if not result["title"]:
+        og_title = soup.find("meta", property="og:title")
+        result["title"] = (og_title.get("content") if og_title else "") \
+            or (soup.title.get_text(strip=True) if soup.title else "")
+    blocked = ("access denied", "cloudflare", "just a moment")
+    if not result["title"] or any(b in result["title"].lower() for b in blocked):
+        result["title"] = _title_from_link(final_url)
 
-            if result["text"]:
-                result["error"] = None
-        except Exception as e:
-            result["error"] = f"All scrapers failed: {str(e)}"
-            
-    # ── STEP 3: Fallback Author Extraction via HTML Meta Tags ────────────
-    # Even if newspaper4k got the text, it often misses authors.
-    # We always do a quick HTML parse to find author tags if they're missing.
     if not result["authors"]:
-        try:
-            # Use same bypass headers
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9"
-            }
-            # Only fetch if we didn't already fetch it in Step 2
-            if not result["text"]: 
-                pass # Handled above
-            else:
-                response = requests.get(url, timeout=10, headers=headers)
-                soup = BeautifulSoup(response.text, "html.parser")
-                
-            authors_found = []
-            
-            # Check for multiple tags of the same type (like multiple dc.creator tags)
-            meta_names = ["author", "byl", "dc.creator"]
-            for name in meta_names:
-                tags = soup.find_all("meta", {"name": name})
-                for tag in tags:
-                    content = tag.get("content")
-                    if content and content.strip() and content.strip() not in authors_found:
-                        authors_found.append(content.strip())
-            
-            if not authors_found:
-                # Also check property="article:author"
-                tags = soup.find_all("meta", {"property": "article:author"})
-                for tag in tags:
-                    content = tag.get("content")
-                    if content and content.strip() and content.strip() not in authors_found:
-                        authors_found.append(content.strip())
-                        
-            if not authors_found:
-                # Check rel="author" links or class="author" elements
-                tags = soup.find_all("a", {"rel": "author"}) + \
-                       soup.find_all(attrs={"class": lambda c: c and "author" in str(c).lower()})
-                for tag in tags:
-                    content = tag.get("content") or tag.get_text()
-                    if content and content.strip() and content.strip() not in authors_found:
-                        authors_found.append(content.strip())
+        result["authors"] = _authors_from_html(soup)
 
-            if authors_found:
-                # Sometimes authors are comma-separated within a single tag
-                final_authors = []
-                for a in authors_found:
-                    cleaned = a.replace(" and ", ",")
-                    final_authors.extend([x.strip() for x in cleaned.split(",") if x.strip()])
-                result["authors"] = list(dict.fromkeys(final_authors)) # remove duplicates
-        except Exception:
-            pass
-
-
-    # ── STEP 3: Fetch the homepage HTML ──────────────────────────────────
-    # We need the homepage to check for About Us / Contact / Privacy pages
-    # (used by criterion 1 and criterion 5)
+    # The homepage is used to look for About, Contact and Privacy pages
     try:
-        parsed = urlparse(url)
-        homepage_url = f"{parsed.scheme}://{parsed.netloc}"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-        homepage_response = requests.get(homepage_url, timeout=8, headers=headers)
-        result["homepage_html"] = homepage_response.text
-    except Exception:
-        result["homepage_html"] = ""
+        parsed = urlparse(final_url)
+        result["homepage_html"] = fetch(f"{parsed.scheme}://{parsed.netloc}", timeout=8)[2]
+    except (BadLink, requests.RequestException):
+        pass
 
-    # Truncate to prevent token exhaustion on our LLM APIs
-    if result.get("text"):
-        result["text"] = result["text"][:4000]
-    if result.get("title"):
-        result["title"] = result["title"][:300]
-        
+    result["text"] = result["text"][:MAX_TEXT_CHARS]
+    result["title"] = result["title"][:300]
     return result
 
 
@@ -275,7 +230,7 @@ def scrape_text(text: str, title: str = "") -> dict:
     """
     return {
         "title": title,
-        "text": text,
+        "text": text[:MAX_TEXT_CHARS],
         "authors": [],
         "publish_date": None,
         "domain": "",         # No domain when text is pasted directly

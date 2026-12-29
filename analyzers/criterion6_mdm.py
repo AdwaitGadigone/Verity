@@ -24,7 +24,7 @@ we can point to the official ITSAP document and say "our tool classifies
 articles using the exact same categories the Canadian government uses."
 """
 
-from gemini_client import call_gemini, get_batch_result  # Our shared Gemini API connection
+from gemini_client import get_batch_result  # Our shared Gemini API connection
 
 
 # ── Score mapping — directly from ITSAP.00.300 definitions ──────────────────
@@ -68,36 +68,7 @@ def analyze(article_data: dict) -> dict:
             "classification": "Unsustainable"
         }
 
-    # Check batch cache first (primed by scorer.py before criteria run)
-    cached = get_batch_result(text, title, "mdm")
-    if cached and "classification" in cached:
-        result = cached
-    else:
-        # Fallback: direct Gemini call
-        sample = f"HEADLINE: {title}\n\nARTICLE TEXT (first 2000 chars):\n{text[:2000]}"
-        prompt = f"""
-You are a misinformation analyst for a Canadian cybersecurity tool.
-Classify this article using the MDM framework from the Canadian Centre
-for Cyber Security (ITSAP.00.300).
-
-The 5 classifications are:
-1. "Valid" -- Factually correct, based on confirmable data, not misleading
-2. "Misinformation" -- Contains false information, NOT intentionally designed to harm
-3. "Malinformation" -- Based in truth but exaggerated or distorted to mislead
-4. "Disinformation" -- Intentionally false, deliberately designed to manipulate
-5. "Unsustainable" -- Cannot be confirmed or disproved based on available information
-
-Article:
-{sample}
-
-Respond with ONLY valid JSON:
-{{
-  "classification": "<one of: Valid, Misinformation, Malinformation, Disinformation, Unsustainable>",
-  "reason": "<2-3 short sentences explaining why this classification applies>"
-}}
-"""
-        result = call_gemini(prompt)
-
+    result = get_batch_result(text, title, "mdm")
     if result and "classification" in result:
         classification = result["classification"]
         reason = result.get("reason", "Classification complete")
@@ -113,9 +84,10 @@ Respond with ONLY valid JSON:
             "classification": classification
         }
 
-    # If Gemini failed, default to Unsustainable (neutral)
     return {
         "score": 50,
-        "reason": "MDM classification unavailable -- treated as Unsustainable",
-        "classification": "Unsustainable"
+        "reason": "The AI classification didn't run for this one.",
+        "classification": "Unsustainable",
+        "is_na": True,
+        "badge_text": "Not checked",
     }
