@@ -4,6 +4,8 @@
 
 Verity is an AI-powered credibility analysis tool built for Canadians. It evaluates news articles and identifies misinformation, disinformation, and malinformation (MDM) using the **Canadian Centre for Cyber Security (ITSAP.00.300)** guidelines.
 
+![Verity with a made-up story pasted in](docs/paste.png)
+
 | A real Statistics Canada release | A made-up story about ice water |
 | --- | --- |
 | ![Verity scoring a real release 93 out of 100](docs/real.png) | ![Verity scoring a made-up story 9 out of 100](docs/fake.png) |
