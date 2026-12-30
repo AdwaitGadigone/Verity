@@ -1,6 +1,6 @@
 # Verity &mdash; Canadian Misinformation Detector 🇨🇦
 
-[**🔴 Live Demo: verityca.vercel.app**](https://verityca.vercel.app/)
+[**🔴 Live Demo: verityca.vercel.app**](https://verityca.vercel.app/) · [**🎬 Watch the demo video**](https://www.youtube.com/watch?v=mqOSnD_uOEQ)
 
 Verity is an AI-powered credibility analysis tool built for Canadians. It evaluates news articles and identifies misinformation, disinformation, and malinformation (MDM) using the **Canadian Centre for Cyber Security (ITSAP.00.300)** guidelines.
 
